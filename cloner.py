@@ -7,7 +7,6 @@ import uuid
 import socket
 import random
 import asyncio
-from collections import deque
 from datetime import datetime, timezone
 
 try:
@@ -51,16 +50,16 @@ DUMP_CHANNEL_ID = int(os.environ.get("DUMP_CHANNEL_ID", "0"))
 WORKER_REPO_NAME = os.environ.get("WORKER_REPO_NAME", "ondemand-worker").lower()
 WORKER_ID = f"{WORKER_REPO_NAME.split('/')[-1]}-{os.environ.get('GITHUB_RUN_ID', uuid.uuid4().hex[:6])}"
 
-MAX_DAEMON_LIFETIME = 1620      # ၂၇ မိနစ် (timeout 35m ထက် ၈ မိနစ်ကြိုပြီး Worker အသစ်သို့ လွှဲမည်)
-MAX_NEW_TASK_TIME = 1320        # ၂၂ မိနစ်ကျော်လျှင် Task အသစ် ထပ်မယူတော့ပါ
-MAX_IDLE_SECONDS = 60           # Queue ထဲ အလုပ်မရှိလျှင် စက္ကန့် ၆၀ နေပြီး ချက်ချင်းပိတ်မည်
-PART_SIZE = 512 * 1024          # 512 KB
-MAX_TELEGRAM_BOT_PARTS = 4000   # Telegram Bot API အမြင့်ဆုံး Limit (2000 MiB)
-MAX_ACCEPTABLE_WAIT_SEC = 180   # ၃ မိနစ်ကျော် FloodWait ဖြစ်လျှင် GitHub မိနစ် မကုန်စေရန် ရပ်မည်
+# timeout-minutes: 35 နှင့် ကိုက်ညီအောင် ၈ မိနစ် ကြိုတင် Safety Buffer ထားထားသည်
+MAX_DAEMON_LIFETIME = 1620    # ၂၇ မိနစ် (ကျော်လျှင် ကျန် Batch ကို Worker အသစ်သို့ လွှဲမည်)
+MAX_NEW_TASK_TIME = 1320      # ၂၂ မိနစ်ကျော်လျှင် Task အသစ် ထပ်မယူတော့ပါ
+MAX_IDLE_SECONDS = 60         # Queue ထဲ အလုပ်မရှိလျှင် စက္ကန့် ၆၀ နေပြီး ချက်ချင်းပိတ်မည်
+PART_SIZE = 512 * 1024        # 512 KB
+MAX_TELEGRAM_BOT_PARTS = 4000 # Telegram Bot API အမြင့်ဆုံး Limit (2000 MiB)
 
 
 # ==========================================
-# UI HELPERS, FLOOD DETECTION & SOCKET TUNING
+# UI HELPERS & SOCKET TUNING
 # ==========================================
 def make_block_bar(pct: float, length: int = 10) -> str:
     filled = min(length, max(0, int(round((pct / 100) * length))))
@@ -77,27 +76,13 @@ def format_eta(seconds: float) -> str:
 
 
 def extract_wait_seconds(err: Exception) -> float:
-    secs = getattr(err, "seconds", None)
-    if secs:
-        return float(secs)
+    if hasattr(err, "seconds") and getattr(err, "seconds"):
+        return float(err.seconds)
     msg = str(err)
-    m1 = re.search(r"wait of (\d+) seconds", msg, re.IGNORECASE)
-    if m1:
-        return float(m1.group(1))
-    m2 = re.search(r"FLOOD_(?:PREMIUM_)?WAIT_(\d+)", msg, re.IGNORECASE)
-    if m2:
-        return float(m2.group(1))
+    match = re.search(r"wait of (\d+) seconds", msg, re.IGNORECASE)
+    if match:
+        return float(match.group(1))
     return 0.0
-
-
-def is_premium_wait_error(err: Exception) -> bool:
-    cls_name = err.__class__.__name__.upper()
-    msg = str(err).upper()
-    return "PREMIUM" in cls_name or "FLOOD_PREMIUM_WAIT" in msg
-
-
-def is_file_ref_expired(err: Exception) -> bool:
-    return "FILE_REFERENCE_EXPIRED" in str(err).upper()
 
 
 def tune_sender_socket(sender: MTProtoSender):
@@ -120,33 +105,11 @@ async def safe_download_media(client: TelegramClient, msg, **kwargs):
         except Exception as e:
             wait_sec = extract_wait_seconds(e)
             if wait_sec > 0:
-                if wait_sec > MAX_ACCEPTABLE_WAIT_SEC:
-                    raise RuntimeError(
-                        f"Telegram Account ခေတ္တကန့်သတ်ခံထားရပါသည် ({format_eta(wait_sec)} နေမှ ပြန်လည်ကြိုးစားပေးပါ)။"
-                    )
                 await asyncio.sleep(wait_sec + 1.0)
             else:
                 if attempt == 7:
                     raise
                 await asyncio.sleep(1.2)
-
-
-async def safe_send_file(client: TelegramClient, entity, **kwargs):
-    for attempt in range(6):
-        try:
-            return await client.send_file(entity, **kwargs)
-        except Exception as e:
-            wait_sec = extract_wait_seconds(e)
-            if wait_sec > 0:
-                if wait_sec > MAX_ACCEPTABLE_WAIT_SEC:
-                    raise RuntimeError(
-                        f"Telegram Upload Limit ဖြစ်နေပါသည် ({format_eta(wait_sec)} နေမှ ပြန်လည်ကြိုးစားပေးပါ)။"
-                    )
-                await asyncio.sleep(wait_sec + 1.0)
-            else:
-                if attempt == 5:
-                    raise
-                await asyncio.sleep(1.0)
 
 
 async def resolve_dump_channel(client: TelegramClient):
@@ -276,7 +239,7 @@ class PersistentSenderPool:
 
 
 # ==========================================
-# FULL-TURBO STREAMING ENGINE (PER-KEY PAUSE, NO THROTTLING)
+# DEADLOCK-SAFE STREAMING TRANSFER ENGINE
 # ==========================================
 async def download_part_once(dl_sender: MTProtoSender, location, part_idx: int, file_size: int) -> bytes:
     offset = part_idx * PART_SIZE
@@ -296,6 +259,38 @@ async def download_part_once(dl_sender: MTProtoSender, location, part_idx: int, 
     return bytes(buf[:expected_len])
 
 
+async def upload_part_with_retry(
+    ul_sender: MTProtoSender,
+    is_big: bool,
+    file_id: int,
+    part_idx: int,
+    total_parts: int,
+    chunk_data: bytes
+):
+    for attempt in range(12):
+        try:
+            if is_big:
+                await ul_sender.send(
+                    SaveBigFilePartRequest(file_id, part_idx, total_parts, chunk_data)
+                )
+            else:
+                await ul_sender.send(
+                    SaveFilePartRequest(file_id, part_idx, chunk_data)
+                )
+            return len(chunk_data)
+        except Exception as e:
+            err_str = str(e).upper()
+            if "FILE_PARTS_INVALID" in err_str or "FILE_PART_TOO_BIG" in err_str:
+                raise
+            wait_sec = extract_wait_seconds(e)
+            if wait_sec > 0:
+                await asyncio.sleep(wait_sec + 0.5)
+            else:
+                if attempt == 11:
+                    raise
+                await asyncio.sleep(0.5)
+
+
 async def stream_document_turbo(
     pool: PersistentSenderPool,
     user_client: TelegramClient,
@@ -309,8 +304,7 @@ async def stream_document_turbo(
     step_counter: str,
     worker_count: int,
     mode_badge: str,
-    is_video: bool,
-    refresh_ref_cb=None
+    is_video: bool
 ):
     file_size = document.size
     total_parts = math.ceil(file_size / PART_SIZE)
@@ -341,12 +335,7 @@ async def stream_document_turbo(
     for part_idx in range(total_parts):
         part_queue.put_nowait((part_idx, 0))
 
-    chunk_queue = asyncio.Queue(maxsize=ul_worker_count * ul_pipeline * 3)
-
-    # Auth Key တစ်ခုချင်းစီအလိုက် သီးခြား Pause မှတ်မည် (အခြား Key များ၏ Speed ကို လုံးဝမထိခိုက်)
-    dl_key_ids = list({getattr(s.auth_key, "key_id", id(s)) for s in dl_senders})
-    dl_pause_until = {kid: 0.0 for kid in dl_key_ids}
-    ul_pause_until = [0.0]
+    chunk_queue = asyncio.Queue(maxsize=ul_worker_count * ul_pipeline * 2)
 
     remaining_dl = [total_parts]
     uploaded_bytes = 0
@@ -354,12 +343,6 @@ async def stream_document_turbo(
     last_edit_time = [0.0]
     last_req_ts = [0.0]
     pacer_lock = asyncio.Lock()
-    speed_samples = deque([(start_time, 0)])
-
-    notice_lock = asyncio.Lock()
-    last_notice_ts = [0.0]
-    ref_lock = asyncio.Lock()
-    last_ref_refresh = [0.0]
 
     stop_event = asyncio.Event()
     first_error = [None]
@@ -369,99 +352,9 @@ async def stream_document_turbo(
             first_error[0] = err
         stop_event.set()
 
-    async def notify_limit_if_needed(kind: str, wait_sec: float, is_premium: bool):
-        async with notice_lock:
-            now_n = time.time()
-            if now_n - last_notice_ts[0] < 3.0:
-                return
-            last_notice_ts[0] = now_n
-
-            pct = min(99.0, (uploaded_bytes * 100) / max(file_size, 1))
-            curr_mb = uploaded_bytes / (1024 * 1024)
-            tot_mb = file_size / (1024 * 1024)
-            wait_str = format_eta(wait_sec)
-
-            if is_premium:
-                title = f"⏳ **Telegram Account Limit ({wait_str} စောင့်နေပါသည်)**"
-                hint = (
-                    "ℹ️ Telegram Free Account Limit ကြောင့် ခေတ္တစောင့်ပြီး ပုံမှန်အမြန်နှုန်းဖြင့် ဆက်ပို့ပါမည်။\n"
-                    "*(Limit မရှိဘဲ သုံးလိုပါက Telegram Premium လိုအပ်ပါသည်)*"
-                )
-            elif kind == "ul":
-                title = f"⏳ **Telegram Upload Limit ({wait_str} စောင့်နေပါသည်)**"
-                hint = "ℹ️ Upload ခေတ္တစောင့်ပြီး အလိုအလျောက် ဆက်လက်ပေးပို့ပါမည်။"
-            else:
-                title = f"⏳ **Telegram Server Limit ({wait_str} စောင့်နေပါသည်)**"
-                hint = "ℹ️ ခေတ္တစောင့်ပြီး ပုံမှန်အမြန်နှုန်းဖြင့် ဆက်လက်ပေးပို့ပါမည်။"
-
-            try:
-                await notify_bot.edit_message(
-                    chat_id,
-                    status_msg_id,
-                    f"{title} `({step_counter})`\n"
-                    f"`{make_block_bar(pct)}`\n\n"
-                    f"{hint}\n"
-                    f"📦 **Size:** `{curr_mb:.1f} MB` / `{tot_mb:.1f} MB`"
-                )
-            except Exception:
-                pass
-
-    async def upload_part_smart(ul_sender: MTProtoSender, part_idx: int, chunk_data: bytes):
-        net_retries = 0
-        while not stop_event.is_set():
-            rem_ul = ul_pause_until[0] - time.time()
-            if rem_ul > 0:
-                await asyncio.sleep(min(1.0, rem_ul))
-                continue
-            try:
-                if is_big:
-                    await ul_sender.send(
-                        SaveBigFilePartRequest(file_id, part_idx, total_parts, chunk_data)
-                    )
-                else:
-                    await ul_sender.send(
-                        SaveFilePartRequest(file_id, part_idx, chunk_data)
-                    )
-                return len(chunk_data)
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                err_str = str(e).upper()
-                if "FILE_PARTS_INVALID" in err_str or "FILE_PART_TOO_BIG" in err_str:
-                    raise
-
-                wait_sec = extract_wait_seconds(e)
-                if wait_sec > 0:
-                    if wait_sec > MAX_ACCEPTABLE_WAIT_SEC:
-                        raise RuntimeError(
-                            f"Telegram Upload Limit ဖြစ်နေပါသည် ({format_eta(wait_sec)} နေမှ ပြန်လည်ကြိုးစားပေးပါ)။"
-                        )
-                    pause_end = time.time() + wait_sec + 0.4
-                    if pause_end > ul_pause_until[0]:
-                        ul_pause_until[0] = pause_end
-                    if wait_sec >= 10:
-                        await notify_limit_if_needed("ul", wait_sec, False)
-                    continue
-
-                net_retries += 1
-                if net_retries >= 12:
-                    raise
-                await asyncio.sleep(0.5)
-        return 0
-
     async def dl_producer(idx: int, dl_sender: MTProtoSender):
-        key_id = getattr(dl_sender.auth_key, "key_id", id(dl_sender))
         await asyncio.sleep(idx * 0.04)
         while not stop_event.is_set():
-            if remaining_dl[0] <= 0:
-                break
-
-            # ဤ Auth Key ခဏနားနေလျှင် Part မယူသေးဘဲ စောင့်မည် (အခြား Key များက ပုံမှန်ဆက်ဆွဲမည်)
-            rem_pause = dl_pause_until[key_id] - time.time()
-            if rem_pause > 0:
-                await asyncio.sleep(min(1.0, rem_pause))
-                continue
-
             try:
                 item = await asyncio.wait_for(part_queue.get(), timeout=0.5)
             except asyncio.TimeoutError:
@@ -472,15 +365,10 @@ async def stream_document_turbo(
             if item is None:
                 break
 
-            p_idx, net_retries = item
-
-            if dl_pause_until[key_id] > time.time():
-                part_queue.put_nowait((p_idx, net_retries))
-                continue
-
+            p_idx, retries = item
             async with pacer_lock:
                 now_p = time.time()
-                gap = 0.018
+                gap = 0.02
                 if now_p - last_req_ts[0] < gap:
                     await asyncio.sleep(gap - (now_p - last_req_ts[0]))
                 last_req_ts[0] = time.time()
@@ -498,50 +386,13 @@ async def stream_document_turbo(
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                if stop_event.is_set():
-                    break
-
-                # ၁။ File Reference သက်တမ်းကုန်လျှင် အလိုအလျောက် Refresh လုပ်မည်
-                if is_file_ref_expired(e) and refresh_ref_cb:
-                    async with ref_lock:
-                        if time.time() - last_ref_refresh[0] > 5.0:
-                            try:
-                                new_ref = await refresh_ref_cb()
-                                if new_ref:
-                                    location.file_reference = new_ref
-                                    last_ref_refresh[0] = time.time()
-                            except Exception:
-                                pass
-                    part_queue.put_nowait((p_idx, net_retries))
-                    continue
-
-                # ၂။ FLOOD_PREMIUM_WAIT / FloodWait (ဤ Key တစ်ခုတည်းသာ စောင့်ပြီး Full Speed ပြန်ဆွဲမည်)
-                wait_sec = extract_wait_seconds(e)
-                if wait_sec > 0:
-                    if wait_sec > MAX_ACCEPTABLE_WAIT_SEC:
-                        trigger_abort(RuntimeError(
-                            f"Telegram Account ခေတ္တကန့်သတ်ခံထားရပါသည် ({format_eta(wait_sec)} နေမှ ပြန်လည်ကြိုးစားပေးပါ)။"
-                        ))
-                        break
-                    now_w = time.time()
-                    pause_end = now_w + wait_sec + 0.4
-                    if pause_end > dl_pause_until[key_id]:
-                        dl_pause_until[key_id] = pause_end
-                    part_queue.put_nowait((p_idx, net_retries))
-
-                    # Key အားလုံး ၁၀ စက္ကန့်အထက် တကယ်ရပ်စောင့်ရမှသာ User ကို အသိပေးမည်
-                    if wait_sec >= 10 and all(dl_pause_until[k] > now_w + 1.0 for k in dl_key_ids):
-                        min_rem = min(dl_pause_until[k] - now_w for k in dl_key_ids)
-                        await notify_limit_if_needed("dl", min_rem, is_premium_wait_error(e))
-                    continue
-
-                # ၃။ သာမန် Network Error
-                if net_retries >= 15:
+                if retries >= 15 or stop_event.is_set():
                     trigger_abort(e)
                     break
-                await asyncio.sleep(0.5 + random.uniform(0.1, 0.3))
+                wait_sec = extract_wait_seconds(e)
+                await asyncio.sleep(wait_sec + random.uniform(0.2, 0.5) if wait_sec > 0 else 0.5)
                 if not stop_event.is_set():
-                    part_queue.put_nowait((p_idx, net_retries + 1))
+                    part_queue.put_nowait((p_idx, retries + 1))
 
     async def ul_consumer(ul_sender: MTProtoSender):
         nonlocal uploaded_bytes
@@ -563,7 +414,7 @@ async def stream_document_turbo(
 
             try:
                 sizes = await asyncio.gather(*(
-                    upload_part_smart(ul_sender, p_idx, c_data)
+                    upload_part_with_retry(ul_sender, is_big, file_id, p_idx, total_parts, c_data)
                     for p_idx, c_data in batch_items
                 ))
             except asyncio.CancelledError:
@@ -575,21 +426,10 @@ async def stream_document_turbo(
             uploaded_bytes += sum(sizes)
 
             now = time.time()
-            any_dl_active = any(now >= dl_pause_until[k] for k in dl_key_ids)
-            if any_dl_active and now >= ul_pause_until[0] and (now - last_edit_time[0] >= 2.5):
+            if now - last_edit_time[0] >= 2.5:
                 last_edit_time[0] = now
-
-                speed_samples.append((now, uploaded_bytes))
-                while len(speed_samples) > 2 and (now - speed_samples[0][0] > 8.0):
-                    speed_samples.popleft()
-
-                dt = now - speed_samples[0][0]
-                db = uploaded_bytes - speed_samples[0][1]
-                if dt >= 0.5 and db > 0:
-                    speed_bps = db / dt
-                else:
-                    speed_bps = uploaded_bytes / max(now - start_time, 0.1)
-
+                elapsed = max(now - start_time, 0.1)
+                speed_bps = uploaded_bytes / elapsed
                 speed_mb = speed_bps / (1024 * 1024)
                 pct = min(99.0, (uploaded_bytes * 100) / file_size)
                 curr_mb = uploaded_bytes / (1024 * 1024)
@@ -837,8 +677,7 @@ async def execute_task(
                 f_name = getattr(msg.file, "name", None) or f"file_{msg_id}" + (getattr(msg.file, "ext", "") or ".jpg")
                 ram_file.name = f_name
 
-                sent_msg = await safe_send_file(
-                    bot_client,
+                sent_msg = await bot_client.send_file(
                     chat_id,
                     file=ram_file,
                     caption=msg.text or "",
@@ -904,12 +743,6 @@ async def execute_task(
                 except Exception:
                     uploaded_thumb = None
 
-            async def refresh_file_ref():
-                refreshed = await user_client.get_messages(peer, ids=msg_id)
-                if refreshed and refreshed.document:
-                    return refreshed.document.file_reference
-                return None
-
             input_file = await stream_document_turbo(
                 pool=sender_pool,
                 user_client=user_client,
@@ -923,8 +756,7 @@ async def execute_task(
                 step_counter=step_counter,
                 worker_count=workers,
                 mode_badge=mode_badge,
-                is_video=is_video,
-                refresh_ref_cb=refresh_file_ref
+                is_video=is_video
             )
 
             await bot_client.edit_message(
@@ -946,8 +778,7 @@ async def execute_task(
             )
 
             if use_helper_bridge and helper_dump_entity and main_dump_entity:
-                helper_dump_msg = await safe_send_file(
-                    upload_client,
+                helper_dump_msg = await upload_client.send_file(
                     helper_dump_entity,
                     file=media,
                     caption=msg.text or "",
@@ -960,8 +791,7 @@ async def execute_task(
                     user_id, source_link, peer_str, msg_id, file_name, doc.size, doc.mime_type or "video/mp4"
                 )
             else:
-                sent_msg = await safe_send_file(
-                    bot_client,
+                sent_msg = await bot_client.send_file(
                     chat_id,
                     file=media,
                     caption=msg.text or "",
@@ -1010,7 +840,7 @@ async def execute_task(
 # ==========================================
 async def run_ondemand_worker():
     boot_ts = time.time()
-    print(f"🚀 Starting On-Demand Worker: {WORKER_ID} (DB: {DB_NAME})")
+    print(f"🚀 Starting On-Demand Worker: {WORKER_ID}")
 
     bot_client = TelegramClient(StringSession(), API_ID, API_HASH)
     await bot_client.start(bot_token=BOT_TOKEN)
