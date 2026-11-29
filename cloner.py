@@ -44,6 +44,7 @@ API_ID = int(os.environ.get("API_ID", "0"))
 API_HASH = os.environ.get("API_HASH", "")
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 MONGO_URI = os.environ.get("MONGO_URI", "")
+DB_NAME = os.environ.get("DB_NAME", "restricted_saver_db")
 DUMP_CHANNEL_ID = int(os.environ.get("DUMP_CHANNEL_ID", "0"))
 
 WORKER_REPO_NAME = os.environ.get("WORKER_REPO_NAME", "ondemand-worker").lower()
@@ -846,7 +847,7 @@ async def run_ondemand_worker():
     main_dump_entity = await resolve_dump_channel(bot_client)
 
     mongo = AsyncMongoClient(MONGO_URI)
-    db = mongo["restricted_saver_db"]
+    db = mongo[DB_NAME]
     users_col = db["users"]
     settings_col = db["settings"]
     cache_col = db["file_cache"]
