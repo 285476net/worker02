@@ -7,6 +7,7 @@ import uuid
 import socket
 import random
 import asyncio
+from collections import deque
 from datetime import datetime, timezone
 
 try:
@@ -51,15 +52,16 @@ WORKER_REPO_NAME = os.environ.get("WORKER_REPO_NAME", "ondemand-worker").lower()
 WORKER_ID = f"{WORKER_REPO_NAME.split('/')[-1]}-{os.environ.get('GITHUB_RUN_ID', uuid.uuid4().hex[:6])}"
 
 # timeout-minutes: 35 နှင့် ကိုက်ညီအောင် ၈ မိနစ် ကြိုတင် Safety Buffer ထားထားသည်
-MAX_DAEMON_LIFETIME = 1620    # ၂၇ မိနစ် (ကျော်လျှင် ကျန် Batch ကို Worker အသစ်သို့ လွှဲမည်)
-MAX_NEW_TASK_TIME = 1320      # ၂၂ မိနစ်ကျော်လျှင် Task အသစ် ထပ်မယူတော့ပါ
-MAX_IDLE_SECONDS = 60         # Queue ထဲ အလုပ်မရှိလျှင် စက္ကန့် ၆၀ နေပြီး ချက်ချင်းပိတ်မည်
-PART_SIZE = 512 * 1024        # 512 KB
-MAX_TELEGRAM_BOT_PARTS = 4000 # Telegram Bot API အမြင့်ဆုံး Limit (2000 MiB)
+MAX_DAEMON_LIFETIME = 1620      # ၂၇ မိနစ် (ကျော်လျှင် ကျန် Batch ကို Worker အသစ်သို့ လွှဲမည်)
+MAX_NEW_TASK_TIME = 1320        # ၂၂ မိနစ်ကျော်လျှင် Task အသစ် ထပ်မယူတော့ပါ
+MAX_IDLE_SECONDS = 60           # Queue ထဲ အလုပ်မရှိလျှင် စက္ကန့် ၆၀ နေပြီး ချက်ချင်းပိတ်မည်
+PART_SIZE = 512 * 1024          # 512 KB
+MAX_TELEGRAM_BOT_PARTS = 4000   # Telegram Bot API အမြင့်ဆုံး Limit (2000 MiB)
+MAX_ACCEPTABLE_WAIT_SEC = 180   # ၃ မိနစ်ကျော် FloodWait ဖြစ်လျှင် GitHub မိနစ် မကုန်စေရန် ရပ်မည်
 
 
 # ==========================================
-# UI HELPERS & SOCKET TUNING
+# UI HELPERS, FLOOD DETECTION & SOCKET TUNING
 # ==========================================
 def make_block_bar(pct: float, length: int = 10) -> str:
     filled = min(length, max(0, int(round((pct / 100) * length))))
@@ -76,13 +78,27 @@ def format_eta(seconds: float) -> str:
 
 
 def extract_wait_seconds(err: Exception) -> float:
-    if hasattr(err, "seconds") and getattr(err, "seconds"):
-        return float(err.seconds)
+    secs = getattr(err, "seconds", None)
+    if secs:
+        return float(secs)
     msg = str(err)
-    match = re.search(r"wait of (\d+) seconds", msg, re.IGNORECASE)
-    if match:
-        return float(match.group(1))
+    m1 = re.search(r"wait of (\d+) seconds", msg, re.IGNORECASE)
+    if m1:
+        return float(m1.group(1))
+    m2 = re.search(r"FLOOD_(?:PREMIUM_)?WAIT_(\d+)", msg, re.IGNORECASE)
+    if m2:
+        return float(m2.group(1))
     return 0.0
+
+
+def is_premium_wait_error(err: Exception) -> bool:
+    cls_name = err.__class__.__name__.upper()
+    msg = str(err).upper()
+    return "PREMIUM" in cls_name or "FLOOD_PREMIUM_WAIT" in msg
+
+
+def is_file_ref_expired(err: Exception) -> bool:
+    return "FILE_REFERENCE_EXPIRED" in str(err).upper()
 
 
 def tune_sender_socket(sender: MTProtoSender):
@@ -105,11 +121,33 @@ async def safe_download_media(client: TelegramClient, msg, **kwargs):
         except Exception as e:
             wait_sec = extract_wait_seconds(e)
             if wait_sec > 0:
+                if wait_sec > MAX_ACCEPTABLE_WAIT_SEC:
+                    raise RuntimeError(
+                        f"Telegram Account ခေတ္တကန့်သတ်ခံထားရပါသည် ({format_eta(wait_sec)} နေမှ ပြန်လည်ကြိုးစားပေးပါ)။"
+                    )
                 await asyncio.sleep(wait_sec + 1.0)
             else:
                 if attempt == 7:
                     raise
                 await asyncio.sleep(1.2)
+
+
+async def safe_send_file(client: TelegramClient, entity, **kwargs):
+    for attempt in range(6):
+        try:
+            return await client.send_file(entity, **kwargs)
+        except Exception as e:
+            wait_sec = extract_wait_seconds(e)
+            if wait_sec > 0:
+                if wait_sec > MAX_ACCEPTABLE_WAIT_SEC:
+                    raise RuntimeError(
+                        f"Telegram Upload Limit ဖြစ်နေပါသည် ({format_eta(wait_sec)} နေမှ ပြန်လည်ကြိုးစားပေးပါ)။"
+                    )
+                await asyncio.sleep(wait_sec + 1.0)
+            else:
+                if attempt == 5:
+                    raise
+                await asyncio.sleep(1.0)
 
 
 async def resolve_dump_channel(client: TelegramClient):
@@ -129,6 +167,149 @@ async def send_chat_upload_action(bot_client: TelegramClient, chat_id: int, is_v
         await bot_client(SetTypingRequest(peer=chat_id, action=action))
     except Exception:
         pass
+
+
+# ==========================================
+# ADAPTIVE SPEED CONTROLLER (SHARED COOLDOWN + AUTO-THROTTLE)
+# ==========================================
+class AdaptiveSpeedController:
+    """
+    - ပုံမှန်အချိန်တွင် Full Turbo (0.015s gap / ~30+ MB/s) ဖြင့် အမြန်ဆုံး ဆွဲပေးမည်။
+    - FLOOD_PREMIUM_WAIT / FloodWait ထိသည်နှင့် Worker အားလုံး တစ်ပြိုင်နက် ခဏရပ်ပြီး
+      Eco Safe Speed သို့ အလိုအလျောက် လျှော့ချပေးမည် (Penalty ထပ်မတိုးစေရန်)။
+    - Limit ထပ်မထိဘဲ စက္ကန့် ၂၂ ဆက်တိုက် ချောမွေ့သွားတိုင်း Speed ကို တစ်ဆင့်ချင်း ပြန်တင်ကာ
+      Full Turbo Mode သို့ အလိုအလျောက် ပြန်ရောက်သွားမည်။
+    """
+    def __init__(self, workers: int):
+        self.workers = workers
+        self.base_gap = 0.015          # Full Turbo (~30+ MB/s)
+        self.eco_start_gap = 0.080     # Eco Safe (~6 MB/s)
+        self.max_gap = 0.180           # Ultra Safe (~2.8 MB/s)
+        self.recovery_interval = 22.0  # စက္ကန့် ၂၂ ချောမွေ့လျှင် Speed ပြန်တင်မည်
+
+        self.dl_gap = self.base_gap
+        self.dl_pause_until = 0.0
+        self.ul_pause_until = 0.0
+
+        self.last_dl_limit_ts = 0.0
+        self.last_recovery_ts = 0.0
+        self.is_premium_limited = False
+        self.dl_limit_hits = 0
+
+        self.pacer_lock = asyncio.Lock()
+        self.last_req_ts = 0.0
+        self.notice_lock = asyncio.Lock()
+        self.last_notice_ts = 0.0
+
+    def is_eco_mode(self) -> bool:
+        return self.dl_gap > (self.base_gap + 0.005)
+
+    def get_mode_badge(self) -> str:
+        if self.is_eco_mode():
+            if self.is_premium_limited:
+                return "🐢 Eco Safe (Account Free Limit ထိန်းနေသည်)"
+            return "🐢 Eco Safe (Limit ထိန်းပြီး ပေးပို့နေသည်)"
+        return f"⚡ Turbo ({self.workers}x)"
+
+    async def wait_if_paused(self, kind: str, stop_event: asyncio.Event):
+        while not stop_event.is_set():
+            until = self.dl_pause_until if kind == "dl" else self.ul_pause_until
+            rem = until - time.time()
+            if rem <= 0:
+                return
+            await asyncio.sleep(min(1.0, rem))
+
+    async def pace_download(self):
+        async with self.pacer_lock:
+            now = time.time()
+            # Limit မထိဘဲ ချောမွေ့နေလျှင် Speed ကို တစ်ဆင့်ချင်း Turbo သို့ ပြန်တင်မည်
+            if self.is_eco_mode():
+                since_limit = now - self.last_dl_limit_ts
+                since_rec = now - self.last_recovery_ts
+                if since_limit >= self.recovery_interval and since_rec >= self.recovery_interval:
+                    self.dl_gap = max(self.base_gap, self.dl_gap * 0.62)
+                    self.last_recovery_ts = now
+                    if self.dl_gap <= self.base_gap + 0.005:
+                        self.dl_gap = self.base_gap
+                        self.is_premium_limited = False
+
+            wait_gap = self.dl_gap - (now - self.last_req_ts)
+            if wait_gap > 0:
+                await asyncio.sleep(wait_gap)
+            self.last_req_ts = time.time()
+
+    async def register_limit(
+        self,
+        kind: str,
+        wait_sec: float,
+        is_premium: bool,
+        notify_bot: TelegramClient,
+        chat_id: int,
+        status_msg_id: int,
+        step_counter: str,
+        uploaded_bytes: int,
+        file_size: int
+    ):
+        now = time.time()
+        safe_wait = wait_sec + 1.2
+        pause_until = now + safe_wait
+
+        if kind == "dl":
+            already_paused = (self.dl_pause_until > now + 1.0)
+            if pause_until > self.dl_pause_until:
+                self.dl_pause_until = pause_until
+
+            # တစ်ကြိမ်တည်းတွင် Worker များ ပြိုင်ထိပါက Speed ကို ၁ ခါသာ လျှော့မည်
+            if not already_paused or (now - self.last_dl_limit_ts > 5.0):
+                self.dl_limit_hits += 1
+                self.last_dl_limit_ts = pause_until
+                self.last_recovery_ts = pause_until
+                if is_premium:
+                    self.is_premium_limited = True
+                if not self.is_eco_mode():
+                    self.dl_gap = self.eco_start_gap
+                else:
+                    self.dl_gap = min(self.max_gap, self.dl_gap * 1.4)
+        else:
+            if pause_until > self.ul_pause_until:
+                self.ul_pause_until = pause_until
+
+        # Customer ထံသို့ Limit အခြေအနေ ချက်ချင်း အသိပေးမည် (2.5s debounce)
+        async with self.notice_lock:
+            now_n = time.time()
+            if now_n - self.last_notice_ts < 2.5:
+                return
+            self.last_notice_ts = now_n
+
+            pct = min(99.0, (uploaded_bytes * 100) / max(file_size, 1))
+            curr_mb = uploaded_bytes / (1024 * 1024)
+            tot_mb = file_size / (1024 * 1024)
+            wait_str = format_eta(safe_wait)
+
+            if is_premium:
+                title = f"⏳ **Telegram Account Limit ({wait_str} စောင့်နေပါသည်)**"
+                hint = (
+                    "ℹ️ **Telegram Free Account Limit** ဖြစ်နေသဖြင့် အကောင့်လုံခြုံရေးအတွက် ခေတ္တနားပြီး Safe Speed ဖြင့် ဆက်ပို့ပါမည်။\n"
+                    "*(Limit မရှိဘဲ အမြန်ဆုံးသုံးလိုပါက Telegram Premium လိုအပ်ပါသည်)*"
+                )
+            elif kind == "ul":
+                title = f"⏳ **Telegram Upload Limit ({wait_str} စောင့်နေပါသည်)**"
+                hint = "ℹ️ Upload Server ခေတ္တနားပြီး အလိုအလျောက် ဆက်လက်ပေးပို့ပါမည်။"
+            else:
+                title = f"⏳ **Telegram Server Limit ({wait_str} စောင့်နေပါသည်)**"
+                hint = "ℹ️ အကောင့်လုံခြုံရေးအတွက် ခေတ္တနားပြီး အလိုအလျောက် ဆက်လက်ပေးပို့ပါမည်။"
+
+            try:
+                await notify_bot.edit_message(
+                    chat_id,
+                    status_msg_id,
+                    f"{title} `({step_counter})`\n"
+                    f"`{make_block_bar(pct)}`\n\n"
+                    f"{hint}\n"
+                    f"📦 **Size:** `{curr_mb:.1f} MB` / `{tot_mb:.1f} MB`"
+                )
+            except Exception:
+                pass
 
 
 # ==========================================
@@ -177,7 +358,7 @@ class PersistentSenderPool:
             senders.append(first_sender)
 
         if not is_upload:
-            for _ in range(3):
+            for _ in range(4):
                 if len(senders) >= count:
                     break
                 try:
@@ -239,7 +420,7 @@ class PersistentSenderPool:
 
 
 # ==========================================
-# DEADLOCK-SAFE STREAMING TRANSFER ENGINE
+# HIGH-SPEED + LIMIT-AWARE STREAMING ENGINE
 # ==========================================
 async def download_part_once(dl_sender: MTProtoSender, location, part_idx: int, file_size: int) -> bytes:
     offset = part_idx * PART_SIZE
@@ -259,40 +440,9 @@ async def download_part_once(dl_sender: MTProtoSender, location, part_idx: int, 
     return bytes(buf[:expected_len])
 
 
-async def upload_part_with_retry(
-    ul_sender: MTProtoSender,
-    is_big: bool,
-    file_id: int,
-    part_idx: int,
-    total_parts: int,
-    chunk_data: bytes
-):
-    for attempt in range(12):
-        try:
-            if is_big:
-                await ul_sender.send(
-                    SaveBigFilePartRequest(file_id, part_idx, total_parts, chunk_data)
-                )
-            else:
-                await ul_sender.send(
-                    SaveFilePartRequest(file_id, part_idx, chunk_data)
-                )
-            return len(chunk_data)
-        except Exception as e:
-            err_str = str(e).upper()
-            if "FILE_PARTS_INVALID" in err_str or "FILE_PART_TOO_BIG" in err_str:
-                raise
-            wait_sec = extract_wait_seconds(e)
-            if wait_sec > 0:
-                await asyncio.sleep(wait_sec + 0.5)
-            else:
-                if attempt == 11:
-                    raise
-                await asyncio.sleep(0.5)
-
-
 async def stream_document_turbo(
     pool: PersistentSenderPool,
+    controller: AdaptiveSpeedController,
     user_client: TelegramClient,
     upload_client: TelegramClient,
     upload_bot_key: int,
@@ -303,8 +453,8 @@ async def stream_document_turbo(
     file_name: str,
     step_counter: str,
     worker_count: int,
-    mode_badge: str,
-    is_video: bool
+    is_video: bool,
+    refresh_ref_cb=None
 ):
     file_size = document.size
     total_parts = math.ceil(file_size / PART_SIZE)
@@ -322,7 +472,7 @@ async def stream_document_turbo(
     )
 
     safe_workers = max(4, min(worker_count, 16))
-    dl_worker_count = min(10, safe_workers, total_parts)
+    dl_worker_count = min(12, safe_workers, total_parts)
     ul_worker_count = min(safe_workers, total_parts)
     ul_pipeline = 4
 
@@ -335,26 +485,80 @@ async def stream_document_turbo(
     for part_idx in range(total_parts):
         part_queue.put_nowait((part_idx, 0))
 
-    chunk_queue = asyncio.Queue(maxsize=ul_worker_count * ul_pipeline * 2)
+    # Buffer ကျယ်ထားခြင်းဖြင့် Download နှင့် Upload တစ်ဖက်နှင့်တစ်ဖက် မစောင့်ရဘဲ အမြန်ဆုံးသွားမည်
+    chunk_queue = asyncio.Queue(maxsize=ul_worker_count * ul_pipeline * 3)
 
     remaining_dl = [total_parts]
     uploaded_bytes = 0
     start_time = time.time()
     last_edit_time = [0.0]
-    last_req_ts = [0.0]
-    pacer_lock = asyncio.Lock()
+    speed_samples = deque([(start_time, 0)])
 
     stop_event = asyncio.Event()
     first_error = [None]
+    ref_lock = asyncio.Lock()
+    last_ref_refresh = [0.0]
 
     def trigger_abort(err: Exception):
         if first_error[0] is None:
             first_error[0] = err
         stop_event.set()
 
-    async def dl_producer(idx: int, dl_sender: MTProtoSender):
-        await asyncio.sleep(idx * 0.04)
+    async def upload_part_smart(ul_sender: MTProtoSender, part_idx: int, chunk_data: bytes):
+        net_retries = 0
         while not stop_event.is_set():
+            await controller.wait_if_paused("ul", stop_event)
+            if stop_event.is_set():
+                return 0
+            try:
+                if is_big:
+                    await ul_sender.send(
+                        SaveBigFilePartRequest(file_id, part_idx, total_parts, chunk_data)
+                    )
+                else:
+                    await ul_sender.send(
+                        SaveFilePartRequest(file_id, part_idx, chunk_data)
+                    )
+                return len(chunk_data)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                err_str = str(e).upper()
+                if "FILE_PARTS_INVALID" in err_str or "FILE_PART_TOO_BIG" in err_str:
+                    raise
+
+                wait_sec = extract_wait_seconds(e)
+                if wait_sec > 0:
+                    if wait_sec > MAX_ACCEPTABLE_WAIT_SEC:
+                        raise RuntimeError(
+                            f"Telegram Upload Limit ဖြစ်နေပါသည် ({format_eta(wait_sec)} နေမှ ပြန်လည်ကြိုးစားပေးပါ)။"
+                        )
+                    await controller.register_limit(
+                        kind="ul",
+                        wait_sec=wait_sec,
+                        is_premium=False,
+                        notify_bot=notify_bot,
+                        chat_id=chat_id,
+                        status_msg_id=status_msg_id,
+                        step_counter=step_counter,
+                        uploaded_bytes=uploaded_bytes,
+                        file_size=file_size
+                    )
+                    continue
+
+                net_retries += 1
+                if net_retries >= 12:
+                    raise
+                await asyncio.sleep(0.5)
+        return 0
+
+    async def dl_producer(idx: int, dl_sender: MTProtoSender):
+        await asyncio.sleep(idx * 0.025)
+        while not stop_event.is_set():
+            await controller.wait_if_paused("dl", stop_event)
+            if stop_event.is_set():
+                break
+
             try:
                 item = await asyncio.wait_for(part_queue.get(), timeout=0.5)
             except asyncio.TimeoutError:
@@ -365,13 +569,12 @@ async def stream_document_turbo(
             if item is None:
                 break
 
-            p_idx, retries = item
-            async with pacer_lock:
-                now_p = time.time()
-                gap = 0.02
-                if now_p - last_req_ts[0] < gap:
-                    await asyncio.sleep(gap - (now_p - last_req_ts[0]))
-                last_req_ts[0] = time.time()
+            p_idx, net_retries = item
+
+            await controller.wait_if_paused("dl", stop_event)
+            if stop_event.is_set():
+                break
+            await controller.pace_download()
 
             try:
                 c_data = await download_part_once(dl_sender, location, p_idx, file_size)
@@ -386,13 +589,52 @@ async def stream_document_turbo(
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                if retries >= 15 or stop_event.is_set():
+                if stop_event.is_set():
+                    break
+
+                # ၁။ File Reference သက်တမ်းကုန်လျှင် အလိုအလျောက် Refresh လုပ်မည်
+                if is_file_ref_expired(e) and refresh_ref_cb:
+                    async with ref_lock:
+                        if time.time() - last_ref_refresh[0] > 5.0:
+                            try:
+                                new_ref = await refresh_ref_cb()
+                                if new_ref:
+                                    location.file_reference = new_ref
+                                    last_ref_refresh[0] = time.time()
+                            except Exception:
+                                pass
+                    part_queue.put_nowait((p_idx, net_retries))
+                    continue
+
+                # ၂။ FLOOD_PREMIUM_WAIT / FloodWait (Retry Count ထဲ မနုတ်ဘဲ Shared Cooldown ဖြင့် စောင့်မည်)
+                wait_sec = extract_wait_seconds(e)
+                if wait_sec > 0:
+                    if wait_sec > MAX_ACCEPTABLE_WAIT_SEC:
+                        trigger_abort(RuntimeError(
+                            f"Telegram Account ခေတ္တကန့်သတ်ခံထားရပါသည် ({format_eta(wait_sec)} နေမှ ပြန်လည်ကြိုးစားပေးပါ)။"
+                        ))
+                        break
+                    await controller.register_limit(
+                        kind="dl",
+                        wait_sec=wait_sec,
+                        is_premium=is_premium_wait_error(e),
+                        notify_bot=notify_bot,
+                        chat_id=chat_id,
+                        status_msg_id=status_msg_id,
+                        step_counter=step_counter,
+                        uploaded_bytes=uploaded_bytes,
+                        file_size=file_size
+                    )
+                    part_queue.put_nowait((p_idx, net_retries))
+                    continue
+
+                # ၃။ သာမန် Network Error
+                if net_retries >= 15:
                     trigger_abort(e)
                     break
-                wait_sec = extract_wait_seconds(e)
-                await asyncio.sleep(wait_sec + random.uniform(0.2, 0.5) if wait_sec > 0 else 0.5)
+                await asyncio.sleep(0.5 + random.uniform(0.1, 0.3))
                 if not stop_event.is_set():
-                    part_queue.put_nowait((p_idx, retries + 1))
+                    part_queue.put_nowait((p_idx, net_retries + 1))
 
     async def ul_consumer(ul_sender: MTProtoSender):
         nonlocal uploaded_bytes
@@ -414,7 +656,7 @@ async def stream_document_turbo(
 
             try:
                 sizes = await asyncio.gather(*(
-                    upload_part_with_retry(ul_sender, is_big, file_id, p_idx, total_parts, c_data)
+                    upload_part_smart(ul_sender, p_idx, c_data)
                     for p_idx, c_data in batch_items
                 ))
             except asyncio.CancelledError:
@@ -426,10 +668,22 @@ async def stream_document_turbo(
             uploaded_bytes += sum(sizes)
 
             now = time.time()
-            if now - last_edit_time[0] >= 2.5:
+            # Pause ဖြစ်နေချိန် Limit Message ကို မဖုံးမိအောင် စစ်မည်
+            if now >= controller.dl_pause_until and now >= controller.ul_pause_until and (now - last_edit_time[0] >= 2.5):
                 last_edit_time[0] = now
-                elapsed = max(now - start_time, 0.1)
-                speed_bps = uploaded_bytes / elapsed
+
+                # ၈ စက္ကန့် Rolling Speed တွက်ချက်ခြင်း (Pause ပြီး ပြန်စလျှင် Speed/ETA တိကျစေရန်)
+                speed_samples.append((now, uploaded_bytes))
+                while len(speed_samples) > 2 and (now - speed_samples[0][0] > 8.0):
+                    speed_samples.popleft()
+
+                dt = now - speed_samples[0][0]
+                db = uploaded_bytes - speed_samples[0][1]
+                if dt >= 0.5 and db > 0:
+                    speed_bps = db / dt
+                else:
+                    speed_bps = uploaded_bytes / max(now - start_time, 0.1)
+
                 speed_mb = speed_bps / (1024 * 1024)
                 pct = min(99.0, (uploaded_bytes * 100) / file_size)
                 curr_mb = uploaded_bytes / (1024 * 1024)
@@ -437,6 +691,7 @@ async def stream_document_turbo(
                 rem_sec = (file_size - uploaded_bytes) / max(speed_bps, 1)
 
                 bar_line = make_block_bar(pct)
+                mode_badge = controller.get_mode_badge()
                 asyncio.create_task(send_chat_upload_action(notify_bot, chat_id, is_video, int(pct)))
                 try:
                     await notify_bot.edit_message(
@@ -555,7 +810,8 @@ async def execute_task(
     source_link = str(task.get("source_link", ""))
     helper_bot_id = int(task.get("helper_bot_id", 0) or 0)
 
-    mode_badge = f"⚡ Turbo ({workers}x)"
+    # Batch တစ်ခုလုံးအတွက် Adaptive Speed State ကို မျှဝေထိန်းသိမ်းမည်
+    controller = AdaptiveSpeedController(workers=workers)
 
     user_doc = await users_col.find_one({"user_id": user_id})
     if not user_doc or not user_doc.get("session_string"):
@@ -669,7 +925,7 @@ async def execute_task(
                     status_msg_id,
                     f"⚙️ **Processing... ({step_counter})**\n"
                     f"`{make_block_bar(85)}`\n\n"
-                    f"🚀 **Engine:** `{mode_badge}`"
+                    f"🚀 **Engine:** `{controller.get_mode_badge()}`"
                 )
                 ram_file = io.BytesIO()
                 await safe_download_media(user_client, msg, file=ram_file)
@@ -677,7 +933,8 @@ async def execute_task(
                 f_name = getattr(msg.file, "name", None) or f"file_{msg_id}" + (getattr(msg.file, "ext", "") or ".jpg")
                 ram_file.name = f_name
 
-                sent_msg = await bot_client.send_file(
+                sent_msg = await safe_send_file(
+                    bot_client,
                     chat_id,
                     file=ram_file,
                     caption=msg.text or "",
@@ -728,7 +985,7 @@ async def execute_task(
                 status_msg_id,
                 f"⚙️ **Processing... ({step_counter})**\n"
                 f"`{make_block_bar(0)}`\n\n"
-                f"🚀 **Engine:** `{mode_badge}`\n"
+                f"🚀 **Engine:** `{controller.get_mode_badge()}`\n"
                 f"📦 **Size:** `0.0 MB` / `{size_mb:.1f} MB`"
             )
 
@@ -743,8 +1000,15 @@ async def execute_task(
                 except Exception:
                     uploaded_thumb = None
 
+            async def refresh_file_ref():
+                refreshed = await user_client.get_messages(peer, ids=msg_id)
+                if refreshed and refreshed.document:
+                    return refreshed.document.file_reference
+                return None
+
             input_file = await stream_document_turbo(
                 pool=sender_pool,
+                controller=controller,
                 user_client=user_client,
                 upload_client=upload_client,
                 upload_bot_key=upload_bot_key,
@@ -755,8 +1019,8 @@ async def execute_task(
                 file_name=file_name,
                 step_counter=step_counter,
                 worker_count=workers,
-                mode_badge=mode_badge,
-                is_video=is_video
+                is_video=is_video,
+                refresh_ref_cb=refresh_file_ref
             )
 
             await bot_client.edit_message(
@@ -764,7 +1028,7 @@ async def execute_task(
                 status_msg_id,
                 f"⚙️ **Processing... ({step_counter})**\n"
                 f"`{make_block_bar(100)}`\n\n"
-                f"🚀 **Engine:** `{mode_badge}`\n"
+                f"🚀 **Engine:** `{controller.get_mode_badge()}`\n"
                 f"📦 **Size:** `{size_mb:.1f} MB` / `{size_mb:.1f} MB`\n"
                 f"✨ **ပို့စ်ကို ပေးပို့နေပါသည်...**"
             )
@@ -778,7 +1042,8 @@ async def execute_task(
             )
 
             if use_helper_bridge and helper_dump_entity and main_dump_entity:
-                helper_dump_msg = await upload_client.send_file(
+                helper_dump_msg = await safe_send_file(
+                    upload_client,
                     helper_dump_entity,
                     file=media,
                     caption=msg.text or "",
@@ -791,7 +1056,8 @@ async def execute_task(
                     user_id, source_link, peer_str, msg_id, file_name, doc.size, doc.mime_type or "video/mp4"
                 )
             else:
-                sent_msg = await bot_client.send_file(
+                sent_msg = await safe_send_file(
+                    bot_client,
                     chat_id,
                     file=media,
                     caption=msg.text or "",
@@ -840,7 +1106,7 @@ async def execute_task(
 # ==========================================
 async def run_ondemand_worker():
     boot_ts = time.time()
-    print(f"🚀 Starting On-Demand Worker: {WORKER_ID}")
+    print(f"🚀 Starting On-Demand Worker: {WORKER_ID} (DB: {DB_NAME})")
 
     bot_client = TelegramClient(StringSession(), API_ID, API_HASH)
     await bot_client.start(bot_token=BOT_TOKEN)
