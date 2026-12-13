@@ -131,6 +131,82 @@ async def send_chat_upload_action(bot_client: TelegramClient, chat_id: int, is_v
         pass
 
 
+def prepare_safe_caption(msg, is_media: bool = True):
+    raw_text = msg.raw_text or ""
+    if not raw_text.strip():
+        return "", None
+
+    # Telegram Bot Media Caption Limit (1024 chars)
+    if is_media and len(raw_text) > 1024:
+        raw_text = raw_text[:1024]
+
+    if not msg.entities:
+        return raw_text, None
+
+    utf16_bytes = raw_text.encode("utf-16-le")
+    utf16_len = len(utf16_bytes) // 2
+
+    def is_low_surrogate(idx: int) -> bool:
+        if idx <= 0 or idx >= utf16_len:
+            return False
+        code_unit = int.from_bytes(utf16_bytes[idx * 2 : idx * 2 + 2], "little")
+        return 0xDC00 <= code_unit <= 0xDFFF
+
+    safe_entities = []
+    for ent in msg.entities:
+        offset = getattr(ent, "offset", 0)
+        length = getattr(ent, "length", 0)
+        end = offset + length
+        if offset < 0 or length <= 0 or end > utf16_len:
+            continue
+        if is_low_surrogate(offset) or is_low_surrogate(end):
+            continue
+        safe_entities.append(ent)
+
+    return raw_text, (safe_entities or None)
+
+
+async def safe_send_file(client: TelegramClient, entity, file, msg):
+    caption, entities = prepare_safe_caption(msg, is_media=True)
+    try:
+        return await client.send_file(
+            entity,
+            file=file,
+            caption=caption,
+            formatting_entities=entities,
+            parse_mode=None
+        )
+    except Exception as e:
+        if "invalid bounds" in str(e).lower() or "entity" in str(e).lower():
+            return await client.send_file(
+                entity,
+                file=file,
+                caption=caption,
+                formatting_entities=None,
+                parse_mode=None
+            )
+        raise
+
+
+async def safe_send_message(client: TelegramClient, entity, msg):
+    text, entities = prepare_safe_caption(msg, is_media=False)
+    try:
+        return await client.send_message(
+            entity,
+            text,
+            formatting_entities=entities,
+            parse_mode=None
+        )
+    except Exception as e:
+        if "invalid bounds" in str(e).lower() or "entity" in str(e).lower():
+            return await client.send_message(
+                entity,
+                text,
+                formatting_entities=None,
+                parse_mode=None
+            )
+        raise
+
 # ==========================================
 # PRE-WARMED SENDER POOL
 # ==========================================
@@ -636,8 +712,8 @@ async def execute_task(
 
             # ၁။ စာသားသက်သက်
             if not msg.media:
-                if msg.text:
-                    sent_msg = await bot_client.send_message(chat_id, msg.text, formatting_entities=msg.entities)
+                if msg.raw_text and msg.raw_text.strip():
+                    sent_msg = await safe_send_message(bot_client, chat_id, msg)
                     if main_dump_entity:
                         d_msg = await bot_client.send_message(main_dump_entity, sent_msg)
                         await save_cache_record(
@@ -677,12 +753,8 @@ async def execute_task(
                 f_name = getattr(msg.file, "name", None) or f"file_{msg_id}" + (getattr(msg.file, "ext", "") or ".jpg")
                 ram_file.name = f_name
 
-                sent_msg = await bot_client.send_file(
-                    chat_id,
-                    file=ram_file,
-                    caption=msg.text or "",
-                    formatting_entities=msg.entities
-                )
+                sent_msg = await safe_send_file(bot_client, chat_id, ram_file, msg)
+                
                 if main_dump_entity:
                     d_msg = await bot_client.send_message(main_dump_entity, sent_msg)
                     await save_cache_record(
@@ -778,12 +850,8 @@ async def execute_task(
             )
 
             if use_helper_bridge and helper_dump_entity and main_dump_entity:
-                helper_dump_msg = await upload_client.send_file(
-                    helper_dump_entity,
-                    file=media,
-                    caption=msg.text or "",
-                    formatting_entities=msg.entities
-                )
+                helper_dump_msg = await safe_send_file(upload_client, helper_dump_entity, media, msg)
+                
                 main_copy = await bot_client.get_messages(main_dump_entity, ids=helper_dump_msg.id)
                 await bot_client.send_message(chat_id, main_copy)
                 await save_cache_record(
@@ -791,12 +859,8 @@ async def execute_task(
                     user_id, source_link, peer_str, msg_id, file_name, doc.size, doc.mime_type or "video/mp4"
                 )
             else:
-                sent_msg = await bot_client.send_file(
-                    chat_id,
-                    file=media,
-                    caption=msg.text or "",
-                    formatting_entities=msg.entities
-                )
+                sent_msg = await safe_send_file(bot_client, chat_id, media, msg)
+                
                 if main_dump_entity:
                     d_msg = await bot_client.send_message(main_dump_entity, sent_msg)
                     await save_cache_record(
